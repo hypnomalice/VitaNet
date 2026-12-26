@@ -7,7 +7,7 @@ url="https://github.com/hypnomalice/VitaNet"
 license=('MIT')
 options=('staticlibs')
 source=("https://github.com/hypnomalice/VitaNet/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('ef05ff772080e3986aee2cf6c61e5486aeeb08eb7752d453c9bf335a68961d1f')
 
 build() {
   cd "VitaNet-${pkgver}"
