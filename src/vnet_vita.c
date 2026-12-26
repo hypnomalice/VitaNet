@@ -232,7 +232,7 @@ VnetResult vnet_adhoc_get_peers(uint32_t *out_ipv4_hosts, uint32_t max_peers, ui
 
 VnetSocket vnet_udp_open(uint16_t bind_port, bool non_blocking, bool allow_broadcast) {
     if (!s_net.initialized) return VNET_INVALID_SOCKET;
-    int s = sceNetSocket("VnetUDP", SCE_NET_AF_INET, SCE_NET_SOCK_DGRAM, SCE_NET_IPPROTO_UDP);
+    int s = sceNetSocket("VnetUDP", SCE_NET_AF_INET, SCE_NET_SOCK_DGRAM, 0);
     if (s < 0) return VNET_INVALID_SOCKET;
 
     int one = 1;
@@ -285,7 +285,7 @@ int32_t vnet_udp_recvfrom(VnetSocket sock, VnetAddr *out_src, void *buf, size_t 
 
 VnetSocket vnet_tcp_connect(const VnetAddr *dst, bool non_blocking) {
     if (!s_net.initialized || !dst) return VNET_INVALID_SOCKET;
-    int s = sceNetSocket("VnetTCP", SCE_NET_AF_INET, SCE_NET_SOCK_STREAM, SCE_NET_IPPROTO_TCP);
+    int s = sceNetSocket("VnetTCP", SCE_NET_AF_INET, SCE_NET_SOCK_STREAM, 0);
     if (s < 0) return VNET_INVALID_SOCKET;
 
     int one = 1;
@@ -307,7 +307,7 @@ VnetSocket vnet_tcp_connect(const VnetAddr *dst, bool non_blocking) {
 
 VnetSocket vnet_tcp_listen(uint16_t bind_port, int backlog, bool non_blocking) {
     if (!s_net.initialized) return VNET_INVALID_SOCKET;
-    int s = sceNetSocket("VnetSrv", SCE_NET_AF_INET, SCE_NET_SOCK_STREAM, SCE_NET_IPPROTO_TCP);
+    int s = sceNetSocket("VnetSrv", SCE_NET_AF_INET, SCE_NET_SOCK_STREAM, 0);
     if (s < 0) return VNET_INVALID_SOCKET;
 
     int one = 1;
