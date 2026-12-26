@@ -400,7 +400,9 @@ VnetResult vnet_http_request(const VnetHttpRequest *req,
     sceHttpSetConnectTimeOut(tmpl, timeout_us);
     sceHttpSetSendTimeOut(tmpl, timeout_us);
     sceHttpSetRecvTimeOut(tmpl, timeout_us);
-    if (!req->verify_tls) {
+    if (req->verify_tls) {
+        sceHttpsEnableOption(SCE_HTTPS_FLAG_SERVER_VERIFY);
+    } else {
         sceHttpsDisableOption(SCE_HTTPS_FLAG_SERVER_VERIFY);
     }
 
