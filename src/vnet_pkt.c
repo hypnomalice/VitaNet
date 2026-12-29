@@ -69,18 +69,26 @@ void vnet_ipv4_format(uint32_t ipv4_host, char out_str[16]) {
 }
 
 /* =========================================================================
- * Standard IEEE 802.3 CRC-32 (Bitwise, zero table RAM overhead)
+ * Standard IEEE 802.3 CRC-32 (256-entry LUT, lazily initialized)
  * ========================================================================= */
 
 uint32_t vnet_crc32(const void *data, size_t len) {
+    static uint32_t lut[256];
+    static bool lut_ready = false;
+    if (!lut_ready) {
+        for (uint32_t i = 0; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b) {
+                c = (c & 1u) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
+            }
+            lut[i] = c;
+        }
+        lut_ready = true;
+    }
     const uint8_t *p = (const uint8_t *)data;
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; ++i) {
-        crc ^= p[i];
-        for (int b = 0; b < 8; ++b) {
-            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
-            crc = (crc >> 1) ^ (0xEDB88320u & mask);
-        }
+        crc = lut[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
     }
     return ~crc;
 }

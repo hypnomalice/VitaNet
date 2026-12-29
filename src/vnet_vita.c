@@ -137,10 +137,9 @@ VnetResult vnet_init(const VnetDesc *desc) {
         if (sceSysmoduleIsLoaded(SCE_SYSMODULE_HTTP) != SCE_SYSMODULE_LOADED) {
             sceSysmoduleLoadModule(SCE_SYSMODULE_HTTP);
         }
-        if (sceSslInit(s_net.desc.ssl_pool_bytes) >= 0 ||
-            sceHttpInit(s_net.desc.http_pool_bytes) >= 0) {
-            /* Ensure Http is initialized even if Ssl succeeded */
-            sceHttpInit(s_net.desc.http_pool_bytes);
+        int ssl_r  = sceSslInit(s_net.desc.ssl_pool_bytes);
+        int http_r = sceHttpInit(s_net.desc.http_pool_bytes);
+        if (ssl_r >= 0 || http_r >= 0) {
             s_net.http_ssl_inited = true;
         }
     }
