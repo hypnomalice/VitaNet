@@ -103,6 +103,9 @@ static void test_lan_beacon(void) {
 }
 
 int main(void) {
+    VnetDesc d;
+    vnet_desc_defaults(&d);
+    assert(d.enable_http_ssl == false);
     test_ipv4_helpers();
     test_packet_crc_and_tamper();
     test_ack_wraparound();

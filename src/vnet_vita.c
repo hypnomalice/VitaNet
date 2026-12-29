@@ -10,7 +10,8 @@ void vnet_desc_defaults(VnetDesc *desc) {
     desc->net_pool_bytes  = 256u * 1024u;
     desc->ssl_pool_bytes  = 256u * 1024u;
     desc->http_pool_bytes = 256u * 1024u;
-    desc->enable_http_ssl = true;
+    /* Default false to save 768 KiB + SSL/HTTP sysmodules for LAN/UDP games; opt in for HTTP/HTTPS */
+    desc->enable_http_ssl = false;
     desc->user_agent      = "VitaNet/1.0";
 }
 
@@ -80,6 +81,7 @@ static struct {
     bool     http_inited;
     bool     http_ssl_inited;
     int      http_tmpl;
+    int      resolver_id;
     void    *net_pool;
     VnetDesc desc;
     char     user_agent[64];
@@ -96,7 +98,8 @@ static void fill_sockaddr_in(SceNetSockaddrIn *sa, uint32_t ipv4_host, uint16_t 
 VnetResult vnet_init(const VnetDesc *desc) {
     if (s_net.initialized) return VNET_ERR_ALREADY_INIT;
     memset(&s_net, 0, sizeof(s_net));
-    s_net.http_tmpl = -1;
+    s_net.http_tmpl   = -1;
+    s_net.resolver_id = -1;
 
     if (desc) {
         s_net.desc = *desc;
@@ -188,6 +191,10 @@ VnetResult vnet_init(const VnetDesc *desc) {
 
 void vnet_shutdown(void) {
     if (!s_net.initialized) return;
+    if (s_net.resolver_id >= 0) {
+        sceNetResolverDestroy(s_net.resolver_id);
+        s_net.resolver_id = -1;
+    }
     if (s_net.http_tmpl >= 0) {
         sceHttpDeleteTemplate(s_net.http_tmpl);
         s_net.http_tmpl = -1;
@@ -210,7 +217,8 @@ void vnet_shutdown(void) {
         free(s_net.net_pool);
     }
     memset(&s_net, 0, sizeof(s_net));
-    s_net.http_tmpl = -1;
+    s_net.http_tmpl   = -1;
+    s_net.resolver_id = -1;
 }
 
 VnetResult vnet_get_status(VnetStatus *out_status) {
@@ -246,11 +254,12 @@ VnetResult vnet_resolve_ipv4(const char *hostname, uint32_t *out_ipv4_host) {
     if (vnet_ipv4_parse(hostname, out_ipv4_host)) return VNET_OK;
     if (!s_net.initialized) return VNET_ERR_NOT_INIT;
 
-    int rid = sceNetResolverCreate("VnetRes", NULL, 0);
-    if (rid < 0) return VNET_ERR_DNS;
+    if (s_net.resolver_id < 0) {
+        s_net.resolver_id = sceNetResolverCreate("VnetRes", NULL, 0);
+        if (s_net.resolver_id < 0) return VNET_ERR_DNS;
+    }
     SceNetInAddr addr;
-    int r = sceNetResolverStartNtoa(rid, hostname, &addr, 5 * 1000 * 1000, 2, 0);
-    sceNetResolverDestroy(rid);
+    int r = sceNetResolverStartNtoa(s_net.resolver_id, hostname, &addr, 5 * 1000 * 1000, 2, 0);
     if (r < 0) return VNET_ERR_DNS;
     *out_ipv4_host = sceNetNtohl(addr.s_addr);
     return VNET_OK;
