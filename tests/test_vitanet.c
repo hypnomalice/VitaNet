@@ -6,12 +6,12 @@
 
 static void test_ipv4_helpers(void) {
     uint32_t ip = 0u;
-    assert(vnet_ipv4_parse("192.168.0.136", &ip));
-    assert(ip == 0xC0A80088u);
+    assert(vnet_ipv4_parse("192.0.2.42", &ip));
+    assert(ip == 0xC000022Au);
 
     char fmt[16];
     vnet_ipv4_format(ip, fmt);
-    assert(strcmp(fmt, "192.168.0.136") == 0);
+    assert(strcmp(fmt, "192.0.2.42") == 0);
 
     assert(!vnet_ipv4_parse("256.0.0.1", &ip));
     assert(!vnet_ipv4_parse("192.168.0", &ip));
@@ -20,6 +20,9 @@ static void test_ipv4_helpers(void) {
 }
 
 static void test_packet_crc_and_tamper(void) {
+    /* Standard IEEE 802.3 CRC-32 check value: "123456789" -> 0xCBF43926 */
+    assert(vnet_crc32("123456789", 9u) == 0xCBF43926u);
+
     const char *msg = "VITA_ROLLBACK_FRAME_42";
     uint8_t wire[128];
     size_t sz = vnet_pkt_encode(0x07u, 1234u, 5678u, 0xA5A50001u,
@@ -63,6 +66,20 @@ static void test_ack_wraparound(void) {
 
     /* Duplicate 65535 -> rejected */
     assert(vnet_ack_on_receive(&st, 65535u) == false);
+
+    /* Regression: exact diff == 32 must set bit 31 (previous remote_seq still in window!) */
+    vnet_ack_init(&st);
+    assert(vnet_ack_on_receive(&st, 100u) == true);
+    assert(vnet_ack_on_receive(&st, 132u) == true);
+    assert(st.remote_seq == 132u);
+    assert(st.recv_bits == (1u << 31));
+    /* Duplicate of 100 (32 behind 132) must now be rejected */
+    assert(vnet_ack_on_receive(&st, 100u) == false);
+
+    /* diff == 33 clears all bits (132 fell out of 32-bit window) */
+    assert(vnet_ack_on_receive(&st, 165u) == true);
+    assert(st.remote_seq == 165u);
+    assert(st.recv_bits == 0u);
 }
 
 static void test_lan_beacon(void) {

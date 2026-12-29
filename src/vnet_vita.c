@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "vitanet/vitanet.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -73,28 +74,30 @@ VnetResult vnet_http_get(const char *url, void *out_body, size_t body_cap, VnetH
 
 static struct {
     bool     initialized;
+    bool     owns_net_stack;
+    bool     netctl_inited;
+    bool     ssl_inited;
+    bool     http_inited;
     bool     http_ssl_inited;
+    int      http_tmpl;
     void    *net_pool;
     VnetDesc desc;
     char     user_agent[64];
 } s_net;
-
-static inline uint32_t swap_u32(uint32_t v) {
-    return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
-           ((v & 0x00FF0000u) >> 8)  | ((v & 0xFF000000u) >> 24);
-}
 
 static void fill_sockaddr_in(SceNetSockaddrIn *sa, uint32_t ipv4_host, uint16_t port) {
     memset(sa, 0, sizeof(*sa));
     sa->sin_len         = (unsigned char)sizeof(*sa);
     sa->sin_family      = SCE_NET_AF_INET;
     sa->sin_port        = sceNetHtons(port);
-    sa->sin_addr.s_addr = swap_u32(ipv4_host);
+    sa->sin_addr.s_addr = sceNetHtonl(ipv4_host);
 }
 
 VnetResult vnet_init(const VnetDesc *desc) {
     if (s_net.initialized) return VNET_ERR_ALREADY_INIT;
     memset(&s_net, 0, sizeof(s_net));
+    s_net.http_tmpl = -1;
+
     if (desc) {
         s_net.desc = *desc;
     } else {
@@ -118,29 +121,64 @@ VnetResult vnet_init(const VnetDesc *desc) {
     param.size   = (int)s_net.desc.net_pool_bytes;
     param.flags  = 0;
     int r = sceNetInit(&param);
-    if (r < 0 && r != (int)SCE_NET_ERROR_EEXIST) {
+    if (r == (int)SCE_NET_ERROR_EEXIST) {
+        /* Network stack already owned by host application/runtime; release our unused pool */
+        free(s_net.net_pool);
+        s_net.net_pool = NULL;
+        s_net.owns_net_stack = false;
+    } else if (r < 0) {
         free(s_net.net_pool);
         s_net.net_pool = NULL;
         return VNET_ERR_SYS;
-    }
-    if (sceNetCtlInit() < 0) {
-        sceNetTerm();
-        free(s_net.net_pool);
-        s_net.net_pool = NULL;
-        return VNET_ERR_SYS;
+    } else {
+        s_net.owns_net_stack = true;
     }
 
+    if (sceNetCtlInit() < 0) {
+        if (s_net.owns_net_stack) {
+            sceNetTerm();
+            free(s_net.net_pool);
+            s_net.net_pool = NULL;
+            s_net.owns_net_stack = false;
+        }
+        return VNET_ERR_SYS;
+    }
+    s_net.netctl_inited = true;
+
     if (s_net.desc.enable_http_ssl) {
+        bool mods_ok = true;
         if (sceSysmoduleIsLoaded(SCE_SYSMODULE_SSL) != SCE_SYSMODULE_LOADED) {
-            sceSysmoduleLoadModule(SCE_SYSMODULE_SSL);
+            if (sceSysmoduleLoadModule(SCE_SYSMODULE_SSL) < 0) mods_ok = false;
         }
-        if (sceSysmoduleIsLoaded(SCE_SYSMODULE_HTTP) != SCE_SYSMODULE_LOADED) {
-            sceSysmoduleLoadModule(SCE_SYSMODULE_HTTP);
+        if (mods_ok && sceSysmoduleIsLoaded(SCE_SYSMODULE_HTTP) != SCE_SYSMODULE_LOADED) {
+            if (sceSysmoduleLoadModule(SCE_SYSMODULE_HTTP) < 0) mods_ok = false;
         }
-        int ssl_r  = sceSslInit(s_net.desc.ssl_pool_bytes);
-        int http_r = sceHttpInit(s_net.desc.http_pool_bytes);
-        if (ssl_r >= 0 || http_r >= 0) {
-            s_net.http_ssl_inited = true;
+        if (mods_ok) {
+            int ssl_r = sceSslInit(s_net.desc.ssl_pool_bytes);
+            if (ssl_r >= 0) s_net.ssl_inited = true;
+            int http_r = (ssl_r >= 0) ? sceHttpInit(s_net.desc.http_pool_bytes) : -1;
+            if (http_r >= 0) s_net.http_inited = true;
+
+            if (s_net.ssl_inited && s_net.http_inited) {
+                s_net.http_tmpl = sceHttpCreateTemplate(s_net.user_agent, SCE_HTTP_VERSION_1_1, SCE_TRUE);
+                if (s_net.http_tmpl >= 0) {
+                    s_net.http_ssl_inited = true;
+                } else {
+                    sceHttpTerm();
+                    s_net.http_inited = false;
+                    sceSslTerm();
+                    s_net.ssl_inited = false;
+                }
+            } else {
+                if (s_net.http_inited) {
+                    sceHttpTerm();
+                    s_net.http_inited = false;
+                }
+                if (s_net.ssl_inited) {
+                    sceSslTerm();
+                    s_net.ssl_inited = false;
+                }
+            }
         }
     }
 
@@ -150,15 +188,29 @@ VnetResult vnet_init(const VnetDesc *desc) {
 
 void vnet_shutdown(void) {
     if (!s_net.initialized) return;
-    if (s_net.http_ssl_inited) {
-        sceHttpTerm();
-        sceSslTerm();
-        s_net.http_ssl_inited = false;
+    if (s_net.http_tmpl >= 0) {
+        sceHttpDeleteTemplate(s_net.http_tmpl);
+        s_net.http_tmpl = -1;
     }
-    sceNetCtlTerm();
-    sceNetTerm();
-    free(s_net.net_pool);
+    if (s_net.http_inited) {
+        sceHttpTerm();
+        s_net.http_inited = false;
+    }
+    if (s_net.ssl_inited) {
+        sceSslTerm();
+        s_net.ssl_inited = false;
+    }
+    s_net.http_ssl_inited = false;
+    if (s_net.netctl_inited) {
+        sceNetCtlTerm();
+        s_net.netctl_inited = false;
+    }
+    if (s_net.owns_net_stack) {
+        sceNetTerm();
+        free(s_net.net_pool);
+    }
     memset(&s_net, 0, sizeof(s_net));
+    s_net.http_tmpl = -1;
 }
 
 VnetResult vnet_get_status(VnetStatus *out_status) {
@@ -200,7 +252,7 @@ VnetResult vnet_resolve_ipv4(const char *hostname, uint32_t *out_ipv4_host) {
     int r = sceNetResolverStartNtoa(rid, hostname, &addr, 5 * 1000 * 1000, 2, 0);
     sceNetResolverDestroy(rid);
     if (r < 0) return VNET_ERR_DNS;
-    *out_ipv4_host = swap_u32(addr.s_addr);
+    *out_ipv4_host = sceNetNtohl(addr.s_addr);
     return VNET_OK;
 }
 
@@ -208,23 +260,32 @@ VnetResult vnet_adhoc_get_peers(uint32_t *out_ipv4_hosts, uint32_t max_peers, ui
     if (!s_net.initialized) return VNET_ERR_NOT_INIT;
     if (out_count) *out_count = 0u;
     if (!out_ipv4_hosts || max_peers == 0u) return VNET_ERR_INVALID_ARG;
+    if (max_peers > UINT_MAX / (unsigned int)sizeof(SceNetCtlAdhocPeerInfo)) {
+        return VNET_ERR_INVALID_ARG;
+    }
 
+    SceNetCtlAdhocPeerInfo stack_peers[16];
+    SceNetCtlAdhocPeerInfo *peers = stack_peers;
+    bool heap_alloc = false;
     unsigned int buflen = max_peers * (unsigned int)sizeof(SceNetCtlAdhocPeerInfo);
-    SceNetCtlAdhocPeerInfo *peers = (SceNetCtlAdhocPeerInfo *)malloc(buflen);
-    if (!peers) return VNET_ERR_OUT_OF_MEMORY;
+    if (max_peers > 16u) {
+        peers = (SceNetCtlAdhocPeerInfo *)malloc(buflen);
+        if (!peers) return VNET_ERR_OUT_OF_MEMORY;
+        heap_alloc = true;
+    }
 
     int r = sceNetCtlAdhocGetPeerList(&buflen, peers);
     if (r < 0) {
-        free(peers);
+        if (heap_alloc) free(peers);
         return VNET_ERR_SYS;
     }
 
     uint32_t count = buflen / (uint32_t)sizeof(SceNetCtlAdhocPeerInfo);
     if (count > max_peers) count = max_peers;
     for (uint32_t i = 0; i < count; ++i) {
-        out_ipv4_hosts[i] = swap_u32(peers[i].inet_addr.s_addr);
+        out_ipv4_hosts[i] = sceNetNtohl(peers[i].inet_addr.s_addr);
     }
-    free(peers);
+    if (heap_alloc) free(peers);
     if (out_count) *out_count = count;
     return VNET_OK;
 }
@@ -255,10 +316,14 @@ VnetSocket vnet_udp_open(uint16_t bind_port, bool non_blocking, bool allow_broad
 }
 
 int32_t vnet_udp_sendto(VnetSocket sock, const VnetAddr *dst, const void *data, size_t len) {
+    if (!s_net.initialized) return VNET_ERR_NOT_INIT;
     if (sock < 0 || !dst || (!data && len > 0u)) return VNET_ERR_INVALID_ARG;
     SceNetSockaddrIn sa;
     fill_sockaddr_in(&sa, dst->ipv4_host, dst->port);
-    int r = sceNetSendto(sock, data, (unsigned int)len, 0, (const SceNetSockaddr *)&sa, sizeof(sa));
+    int r;
+    do {
+        r = sceNetSendto(sock, data, (unsigned int)len, 0, (const SceNetSockaddr *)&sa, sizeof(sa));
+    } while (r < 0 && (uint32_t)r == (uint32_t)SCE_NET_ERROR_EINTR);
     if (r < 0) {
         if ((uint32_t)r == (uint32_t)SCE_NET_ERROR_EWOULDBLOCK) return VNET_ERR_WOULD_BLOCK;
         return VNET_ERR_SYS;
@@ -267,16 +332,21 @@ int32_t vnet_udp_sendto(VnetSocket sock, const VnetAddr *dst, const void *data, 
 }
 
 int32_t vnet_udp_recvfrom(VnetSocket sock, VnetAddr *out_src, void *buf, size_t cap) {
+    if (!s_net.initialized) return VNET_ERR_NOT_INIT;
     if (sock < 0 || !buf || cap == 0u) return VNET_ERR_INVALID_ARG;
     SceNetSockaddrIn sa;
     unsigned int slen = sizeof(sa);
-    int r = sceNetRecvfrom(sock, buf, (unsigned int)cap, 0, (SceNetSockaddr *)&sa, &slen);
+    int r;
+    do {
+        slen = sizeof(sa);
+        r = sceNetRecvfrom(sock, buf, (unsigned int)cap, 0, (SceNetSockaddr *)&sa, &slen);
+    } while (r < 0 && (uint32_t)r == (uint32_t)SCE_NET_ERROR_EINTR);
     if (r < 0) {
         if ((uint32_t)r == (uint32_t)SCE_NET_ERROR_EWOULDBLOCK) return VNET_ERR_WOULD_BLOCK;
         return VNET_ERR_SYS;
     }
     if (out_src) {
-        out_src->ipv4_host = swap_u32(sa.sin_addr.s_addr);
+        out_src->ipv4_host = sceNetNtohl(sa.sin_addr.s_addr);
         out_src->port      = sceNetNtohs(sa.sin_port);
     }
     return (int32_t)r;
@@ -326,10 +396,14 @@ VnetSocket vnet_tcp_listen(uint16_t bind_port, int backlog, bool non_blocking) {
 }
 
 VnetSocket vnet_tcp_accept(VnetSocket listen_sock, VnetAddr *out_peer, bool non_blocking) {
-    if (listen_sock < 0) return VNET_INVALID_SOCKET;
+    if (!s_net.initialized || listen_sock < 0) return VNET_INVALID_SOCKET;
     SceNetSockaddrIn sa;
     unsigned int slen = sizeof(sa);
-    int c = sceNetAccept(listen_sock, (SceNetSockaddr *)&sa, &slen);
+    int c;
+    do {
+        slen = sizeof(sa);
+        c = sceNetAccept(listen_sock, (SceNetSockaddr *)&sa, &slen);
+    } while (c < 0 && (uint32_t)c == (uint32_t)SCE_NET_ERROR_EINTR);
     if (c < 0) return VNET_INVALID_SOCKET;
     int one = 1;
     sceNetSetsockopt(c, SCE_NET_IPPROTO_TCP, SCE_NET_TCP_NODELAY, &one, sizeof(one));
@@ -337,15 +411,19 @@ VnetSocket vnet_tcp_accept(VnetSocket listen_sock, VnetAddr *out_peer, bool non_
         sceNetSetsockopt(c, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &one, sizeof(one));
     }
     if (out_peer) {
-        out_peer->ipv4_host = swap_u32(sa.sin_addr.s_addr);
+        out_peer->ipv4_host = sceNetNtohl(sa.sin_addr.s_addr);
         out_peer->port      = sceNetNtohs(sa.sin_port);
     }
     return (VnetSocket)c;
 }
 
 int32_t vnet_tcp_send(VnetSocket sock, const void *data, size_t len) {
+    if (!s_net.initialized) return VNET_ERR_NOT_INIT;
     if (sock < 0 || (!data && len > 0u)) return VNET_ERR_INVALID_ARG;
-    int r = sceNetSend(sock, data, (unsigned int)len, 0);
+    int r;
+    do {
+        r = sceNetSend(sock, data, (unsigned int)len, 0);
+    } while (r < 0 && (uint32_t)r == (uint32_t)SCE_NET_ERROR_EINTR);
     if (r < 0) {
         if ((uint32_t)r == (uint32_t)SCE_NET_ERROR_EWOULDBLOCK) return VNET_ERR_WOULD_BLOCK;
         return VNET_ERR_SYS;
@@ -354,8 +432,12 @@ int32_t vnet_tcp_send(VnetSocket sock, const void *data, size_t len) {
 }
 
 int32_t vnet_tcp_recv(VnetSocket sock, void *buf, size_t cap) {
+    if (!s_net.initialized) return VNET_ERR_NOT_INIT;
     if (sock < 0 || !buf || cap == 0u) return VNET_ERR_INVALID_ARG;
-    int r = sceNetRecv(sock, buf, (unsigned int)cap, 0);
+    int r;
+    do {
+        r = sceNetRecv(sock, buf, (unsigned int)cap, 0);
+    } while (r < 0 && (uint32_t)r == (uint32_t)SCE_NET_ERROR_EINTR);
     if (r == 0) return VNET_ERR_DISCONNECTED;
     if (r < 0) {
         if ((uint32_t)r == (uint32_t)SCE_NET_ERROR_EWOULDBLOCK) return VNET_ERR_WOULD_BLOCK;
@@ -386,15 +468,15 @@ static int map_http_method(VnetHttpMethod m) {
 VnetResult vnet_http_request(const VnetHttpRequest *req,
                              void *out_body, size_t body_cap,
                              VnetHttpResponse *out_resp) {
-    if (!s_net.initialized || !s_net.http_ssl_inited) return VNET_ERR_NOT_INIT;
-    if (!req || !req->url) return VNET_ERR_INVALID_ARG;
+    if (!s_net.initialized || !s_net.http_ssl_inited || s_net.http_tmpl < 0) return VNET_ERR_NOT_INIT;
+    if (!req || !req->url || (!req->body && req->body_len > 0u)) return VNET_ERR_INVALID_ARG;
 
     if (out_resp) memset(out_resp, 0, sizeof(*out_resp));
 
-    int tmpl = sceHttpCreateTemplate(s_net.user_agent, SCE_HTTP_VERSION_1_1, SCE_TRUE);
-    if (tmpl < 0) return VNET_ERR_HTTP;
-
-    unsigned int timeout_us = (req->timeout_ms > 0u ? req->timeout_ms : 10000u) * 1000u;
+    int tmpl = s_net.http_tmpl;
+    uint32_t t_ms = (req->timeout_ms > 0u) ? req->timeout_ms : 10000u;
+    if (t_ms > 3600000u) t_ms = 3600000u; /* Clamp at 1h before *1000u to prevent overflow */
+    unsigned int timeout_us = (unsigned int)(t_ms * 1000u);
     sceHttpSetResolveTimeOut(tmpl, timeout_us);
     sceHttpSetConnectTimeOut(tmpl, timeout_us);
     sceHttpSetSendTimeOut(tmpl, timeout_us);
@@ -406,16 +488,12 @@ VnetResult vnet_http_request(const VnetHttpRequest *req,
     }
 
     int conn = sceHttpCreateConnectionWithURL(tmpl, req->url, SCE_FALSE);
-    if (conn < 0) {
-        sceHttpDeleteTemplate(tmpl);
-        return VNET_ERR_HTTP;
-    }
+    if (conn < 0) return VNET_ERR_HTTP;
 
     int hreq = sceHttpCreateRequestWithURL(conn, map_http_method(req->method),
                                            req->url, (unsigned long long)req->body_len);
     if (hreq < 0) {
         sceHttpDeleteConnection(conn);
-        sceHttpDeleteTemplate(tmpl);
         return VNET_ERR_HTTP;
     }
 
@@ -427,19 +505,27 @@ VnetResult vnet_http_request(const VnetHttpRequest *req,
     if (r < 0) {
         sceHttpDeleteRequest(hreq);
         sceHttpDeleteConnection(conn);
-        sceHttpDeleteTemplate(tmpl);
         return VNET_ERR_HTTP;
     }
 
     int status = 0;
-    sceHttpGetStatusCode(hreq, &status);
+    if (sceHttpGetStatusCode(hreq, &status) < 0) {
+        sceHttpDeleteRequest(hreq);
+        sceHttpDeleteConnection(conn);
+        return VNET_ERR_HTTP;
+    }
 
     size_t total_read = 0u;
+    VnetResult res = VNET_OK;
     if (out_body && body_cap > 0u) {
         uint8_t *dst = (uint8_t *)out_body;
         while (total_read < body_cap) {
             int n = sceHttpReadData(hreq, dst + total_read, (unsigned int)(body_cap - total_read));
-            if (n <= 0) break;
+            if (n < 0) {
+                res = VNET_ERR_HTTP;
+                break;
+            }
+            if (n == 0) break;
             total_read += (size_t)n;
         }
     }
@@ -451,8 +537,7 @@ VnetResult vnet_http_request(const VnetHttpRequest *req,
 
     sceHttpDeleteRequest(hreq);
     sceHttpDeleteConnection(conn);
-    sceHttpDeleteTemplate(tmpl);
-    return VNET_OK;
+    return res;
 }
 
 VnetResult vnet_http_get(const char *url, void *out_body, size_t body_cap,

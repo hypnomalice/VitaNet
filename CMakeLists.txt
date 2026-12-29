@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.16)
 
-if(DEFINED ENV{VITASDK} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+option(VITANET_HOST_ONLY "Build host-only library without VitaSDK" OFF)
+option(VITANET_BUILD_TESTS "Build host unit tests" OFF)
+
+if(DEFINED ENV{VITASDK} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE AND NOT VITANET_HOST_ONLY AND NOT VITANET_BUILD_TESTS)
     set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "VitaSDK toolchain file")
 endif()
 
 project(VitaNet VERSION 1.0.0 LANGUAGES C)
 
 if(NOT VITA)
-    message(FATAL_ERROR "VitaNet requires the PS Vita (VitaSDK) toolchain")
+    set(VITANET_HOST_ONLY ON)
 endif()
 
 add_library(VitaNet STATIC
@@ -32,16 +35,22 @@ target_include_directories(VitaNet
 target_compile_options(VitaNet PRIVATE
     -Wall -Wextra -Wno-unused-parameter
     -ffunction-sections -fdata-sections
-    -mcpu=cortex-a9 -mfpu=neon
 )
 
-target_link_libraries(VitaNet PUBLIC
-    SceNet_stub
-    SceNetCtl_stub
-    SceHttp_stub
-    SceSsl_stub
-    SceSysmodule_stub
-)
+if(VITA)
+    target_compile_options(VitaNet PRIVATE -mcpu=cortex-a9 -mfpu=neon)
+    target_link_libraries(VitaNet PUBLIC
+        SceNet_stub
+        SceNetCtl_stub
+        SceHttp_stub
+        SceSsl_stub
+        SceSysmodule_stub
+    )
+    set(VITANET_PC_LIBS "-lSceNet_stub -lSceNetCtl_stub -lSceHttp_stub -lSceSsl_stub -lSceSysmodule_stub")
+else()
+    target_compile_definitions(VitaNet PUBLIC VITANET_HOST_ONLY=1)
+    set(VITANET_PC_LIBS "")
+endif()
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -80,3 +89,10 @@ install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/vitanet.pc"
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
 )
+
+if(VITANET_BUILD_TESTS AND NOT VITA)
+    enable_testing()
+    add_executable(test_vitanet tests/test_vitanet.c)
+    target_link_libraries(test_vitanet PRIVATE VitaNet)
+    add_test(NAME test_vitanet COMMAND test_vitanet)
+endif()
